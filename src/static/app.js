@@ -2,7 +2,32 @@ document.addEventListener("DOMContentLoaded", () => {
   const activitiesList = document.getElementById("activities-list");
   const activitySelect = document.getElementById("activity");
   const signupForm = document.getElementById("signup-form");
+  const signupContainer = document.getElementById("signup-container");
   const messageDiv = document.getElementById("message");
+  const adminToggle = document.getElementById("admin-toggle");
+  const loginDialog = document.getElementById("login-dialog");
+  const loginForm = document.getElementById("login-form");
+  const loginMessage = document.getElementById("login-message");
+  let teacherToken = null;
+
+  function updateAuthState() {
+    const isTeacher = Boolean(teacherToken);
+    signupContainer.hidden = !isTeacher;
+    adminToggle.textContent = isTeacher ? "👤 Log out" : "👤";
+    adminToggle.setAttribute("aria-label", isTeacher ? "Log out" : "Teacher login");
+    adminToggle.title = isTeacher ? "Log out" : "Teacher login";
+  }
+
+  function handleExpiredSession() {
+    teacherToken = null;
+    updateAuthState();
+    fetchActivities();
+    loginMessage.textContent = "Your teacher session expired. Please sign in again.";
+    loginMessage.className = "message error";
+    if (!loginDialog.open) {
+      loginDialog.showModal();
+    }
+  }
 
   // Function to fetch activities from API
   async function fetchActivities() {
@@ -12,6 +37,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // Clear loading message
       activitiesList.innerHTML = "";
+      activitySelect.querySelectorAll("option:not(:first-child)").forEach((option) => {
+        option.remove();
+      });
 
       // Populate activities list
       Object.entries(activities).forEach(([name, details]) => {
@@ -29,8 +57,14 @@ document.addEventListener("DOMContentLoaded", () => {
               <ul class="participants-list">
                 ${details.participants
                   .map(
-                    (email) =>
-                      `<li><span class="participant-email">${email}</span><button class="delete-btn" data-activity="${name}" data-email="${email}">❌</button></li>`
+                  (email) => `<li>
+                    <span class="participant-email">${email}</span>
+                    ${
+                      teacherToken
+                        ? `<button class="delete-btn" data-activity="${name}" data-email="${email}" aria-label="Remove ${email}">❌</button>`
+                        : ""
+                    }
+                  </li>`
                   )
                   .join("")}
               </ul>
@@ -80,10 +114,18 @@ document.addEventListener("DOMContentLoaded", () => {
         )}/unregister?email=${encodeURIComponent(email)}`,
         {
           method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${teacherToken}`,
+          },
         }
       );
 
       const result = await response.json();
+
+      if (response.status === 401) {
+        handleExpiredSession();
+        return;
+      }
 
       if (response.ok) {
         messageDiv.textContent = result.message;
@@ -110,6 +152,55 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  adminToggle.addEventListener("click", () => {
+    if (teacherToken) {
+      teacherToken = null;
+      updateAuthState();
+      fetchActivities();
+      return;
+    }
+
+    loginMessage.textContent = "";
+    loginMessage.className = "message hidden";
+    loginDialog.showModal();
+  });
+
+  document.getElementById("cancel-login").addEventListener("click", () => {
+    loginDialog.close();
+  });
+
+  loginForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const formData = new FormData(loginForm);
+
+    try {
+      const response = await fetch("/auth/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          username: formData.get("username"),
+          password: formData.get("password"),
+        }),
+      });
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(result.detail || "Unable to log in");
+      }
+
+      teacherToken = result.access_token;
+      updateAuthState();
+      loginForm.reset();
+      loginDialog.close();
+      fetchActivities();
+    } catch (error) {
+      loginMessage.textContent = error.message || "Unable to log in. Please try again.";
+      loginMessage.className = "message error";
+    }
+  });
+
   // Handle form submission
   signupForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -124,10 +215,18 @@ document.addEventListener("DOMContentLoaded", () => {
         )}/signup?email=${encodeURIComponent(email)}`,
         {
           method: "POST",
+          headers: {
+            Authorization: `Bearer ${teacherToken}`,
+          },
         }
       );
 
       const result = await response.json();
+
+      if (response.status === 401) {
+        handleExpiredSession();
+        return;
+      }
 
       if (response.ok) {
         messageDiv.textContent = result.message;
@@ -156,5 +255,6 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Initialize app
+  updateAuthState();
   fetchActivities();
 });
