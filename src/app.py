@@ -5,14 +5,86 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+import hashlib
+import hmac
 import os
+import time
 from pathlib import Path
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+TEACHER_SESSION_DURATION_SECONDS = 8 * 60 * 60
+
+
+class TeacherLogin(BaseModel):
+    username: str
+    password: str
+
+
+def get_teacher_auth_settings():
+    username = os.getenv("TEACHER_USERNAME")
+    password = os.getenv("TEACHER_PASSWORD")
+    session_secret = os.getenv("TEACHER_SESSION_SECRET")
+    if not username or not password or not session_secret:
+        return None
+    if len(session_secret.encode("utf-8")) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher session secret must be at least 32 bytes"
+        )
+    return username, password, session_secret
+
+
+def create_teacher_session_token(session_secret: str) -> str:
+    expires_at = str(int(time.time()) + TEACHER_SESSION_DURATION_SECONDS)
+    signature = hmac.new(
+        session_secret.encode("utf-8"),
+        expires_at.encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+    return f"{expires_at}.{signature}"
+
+
+def require_teacher(authorization: str | None = Header(default=None)):
+    settings = get_teacher_auth_settings()
+    if settings is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured"
+        )
+
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Teacher login required")
+
+    try:
+        expires_at, signature = authorization[7:].split(".", maxsplit=1)
+        expiration_time = int(expires_at)
+    except ValueError as error:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired teacher session"
+        ) from error
+
+    expected_signature = hmac.new(
+        settings[2].encode("utf-8"),
+        expires_at.encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+    if (
+        expiration_time <= int(time.time())
+        or not hmac.compare_digest(signature, expected_signature)
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired teacher session"
+        )
+
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -83,13 +155,44 @@ def root():
     return RedirectResponse(url="/static/index.html")
 
 
+@app.post("/auth/login")
+def login(teacher: TeacherLogin):
+    settings = get_teacher_auth_settings()
+    if settings is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured"
+        )
+
+    username_matches = hmac.compare_digest(
+        teacher.username.encode("utf-8"),
+        settings[0].encode("utf-8")
+    )
+    password_matches = hmac.compare_digest(
+        teacher.password.encode("utf-8"),
+        settings[1].encode("utf-8")
+    )
+    if not (username_matches and password_matches):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    return {
+        "access_token": create_teacher_session_token(settings[2]),
+        "token_type": "bearer",
+        "expires_in": TEACHER_SESSION_DURATION_SECONDS
+    }
+
+
 @app.get("/activities")
 def get_activities():
     return activities
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    _: None = Depends(require_teacher)
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +214,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    _: None = Depends(require_teacher)
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
